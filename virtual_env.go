@@ -89,9 +89,25 @@ func (v *VirtualEnvironment) ListEnv() map[string]string {
 
 // --- File System Operations ---
 
-// resolvePath converts a virtual path to a real host path.
-// It ensures the path is within the mounted directories.
-func (v *VirtualEnvironment) resolvePath(virtualPath string) (string, error) {
+// ResolvePath converts a virtual path to a real host path.
+// It ensures the path is within the mounted directories, preventing access
+// outside the sandboxed areas.
+//
+// This method is exported to allow framework users to perform custom file
+// operations using the resolved host path, while maintaining the security
+// guarantees of the mount-based sandboxing.
+//
+// Arguments:
+//   - virtualPath: The virtual path to resolve. Can be absolute (starting with "/")
+//     or relative to the current working directory.
+//
+// Returns the resolved host filesystem path, or an error if the path is not
+// within any mounted directory.
+//
+// Security: This method guarantees that the returned path is always within
+// a mounted directory. Path traversal attacks (e.g. "../../etc/passwd") are
+// prevented by path cleaning before mount resolution.
+func (v *VirtualEnvironment) ResolvePath(virtualPath string) (string, error) {
 	v.pathMutex.RLock()
 	defer v.pathMutex.RUnlock()
 
@@ -141,6 +157,25 @@ func (v *VirtualEnvironment) resolvePath(virtualPath string) (string, error) {
 	return realPath, nil
 }
 
+// findMountRoot returns the virtual mount point prefix that best matches
+// the given virtual path. Returns empty string if no mount matches.
+// This is used internally for cross-mount detection.
+func (v *VirtualEnvironment) findMountRoot(virtualPath string) string {
+	p := virtualPath
+	if !strings.HasPrefix(p, "/") {
+		p = vpath.Join(v.cwd, p)
+	}
+	p = vpath.Clean(p)
+
+	var bestMatch string
+	for virt := range v.mounts {
+		if strings.HasPrefix(p, virt) && len(virt) > len(bestMatch) {
+			bestMatch = virt
+		}
+	}
+	return bestMatch
+}
+
 // WriteFile writes data to a file at the specified virtual path.
 // The file is created if it does not exist, or truncated if it does.
 // The permission is fixed to 0644.
@@ -150,8 +185,12 @@ func (v *VirtualEnvironment) resolvePath(virtualPath string) (string, error) {
 //   - data: The content to write.
 //
 // Returns an error if the path cannot be resolved (not mounted) or if the write fails.
+//
+// Notes:
+//   - The parent directory must already exist. If it does not, use MkdirAll
+//     to create it before calling WriteFile.
 func (v *VirtualEnvironment) WriteFile(path string, data []byte) error {
-	realPath, err := v.resolvePath(path)
+	realPath, err := v.ResolvePath(path)
 	if err != nil {
 		return err
 	}
@@ -170,7 +209,7 @@ func (v *VirtualEnvironment) WriteFile(path string, data []byte) error {
 // Returns the read data, or an error if the path cannot be resolved or reading fails.
 // If the file is shorter than (offset + length), it returns the available bytes.
 func (v *VirtualEnvironment) ReadFile(path string, offset int64, length int64) ([]byte, error) {
-	realPath, err := v.resolvePath(path)
+	realPath, err := v.ResolvePath(path)
 	if err != nil {
 		return nil, err
 	}
@@ -207,7 +246,7 @@ func (v *VirtualEnvironment) ReadFile(path string, offset int64, length int64) (
 //
 // Returns an error if the file cannot be opened, path is invalid, or write fails.
 func (v *VirtualEnvironment) RewriteFile(path string, offset int64, data []byte) error {
-	realPath, err := v.resolvePath(path)
+	realPath, err := v.ResolvePath(path)
 	if err != nil {
 		return err
 	}
@@ -231,11 +270,11 @@ func (v *VirtualEnvironment) RewriteFile(path string, offset int64, data []byte)
 //
 // Returns an error if either path cannot be resolved or IO operations fail.
 func (v *VirtualEnvironment) CopyFile(src, dst string) error {
-	realSrc, err := v.resolvePath(src)
+	realSrc, err := v.ResolvePath(src)
 	if err != nil {
 		return err
 	}
-	realDst, err := v.resolvePath(dst)
+	realDst, err := v.ResolvePath(dst)
 	if err != nil {
 		return err
 	}
@@ -254,7 +293,7 @@ func (v *VirtualEnvironment) CopyFile(src, dst string) error {
 //   - This operation is permanent.
 //   - It operates on the underlying host file system via the mount point.
 func (v *VirtualEnvironment) RemoveFile(path string) error {
-	realPath, err := v.resolvePath(path)
+	realPath, err := v.ResolvePath(path)
 	if err != nil {
 		return err
 	}
@@ -267,7 +306,7 @@ func (v *VirtualEnvironment) RemoveFile(path string) error {
 //   - path: The virtual path of the file.
 //   - mode: The new file mode (permissions).
 func (v *VirtualEnvironment) Chmod(path string, mode os.FileMode) error {
-	realPath, err := v.resolvePath(path)
+	realPath, err := v.ResolvePath(path)
 	if err != nil {
 		return err
 	}
@@ -289,7 +328,7 @@ type FileInfo struct {
 //
 // Returns an error if the path is invalid or cannot be read.
 func (v *VirtualEnvironment) ListFile(path string) ([]FileInfo, error) {
-	realPath, err := v.resolvePath(path)
+	realPath, err := v.ResolvePath(path)
 	if err != nil {
 		return nil, err
 	}
@@ -320,7 +359,7 @@ func (v *VirtualEnvironment) ListFile(path string) ([]FileInfo, error) {
 //
 // Returns a list of matching virtual paths.
 func (v *VirtualEnvironment) FindFile(root string, pattern string, recursive bool) ([]string, error) {
-	realRoot, err := v.resolvePath(root)
+	realRoot, err := v.ResolvePath(root)
 	if err != nil {
 		return nil, err
 	}
@@ -364,7 +403,7 @@ func (v *VirtualEnvironment) FindFile(root string, pattern string, recursive boo
 //
 // Returns an error if the path does not exist, is not a directory, or cannot be resolved.
 func (v *VirtualEnvironment) ChangeCurrentDirectory(path string) error {
-	realPath, err := v.resolvePath(path)
+	realPath, err := v.ResolvePath(path)
 	if err != nil {
 		return err
 	}
@@ -395,4 +434,219 @@ func (v *VirtualEnvironment) GetCurrentDirectory() string {
 	v.pathMutex.RLock()
 	defer v.pathMutex.RUnlock()
 	return v.cwd
+}
+
+// --- Extended File System Operations ---
+
+// MkdirAll creates a directory at the specified virtual path, along with any
+// necessary parent directories. It is equivalent to os.MkdirAll.
+//
+// If the directory already exists, MkdirAll does nothing and returns nil
+// (idempotent behavior).
+//
+// Arguments:
+//   - path: The virtual path where the directory should be created.
+//   - perm: The permission bits for newly created directories (e.g. 0755).
+//
+// Returns an error if the path cannot be resolved (not mounted) or if
+// the directory creation fails on the host filesystem.
+func (v *VirtualEnvironment) MkdirAll(path string, perm os.FileMode) error {
+	realPath, err := v.ResolvePath(path)
+	if err != nil {
+		return err
+	}
+	return os.MkdirAll(realPath, perm)
+}
+
+// Stat returns the os.FileInfo for the file or directory at the specified
+// virtual path. It is equivalent to os.Stat.
+//
+// Arguments:
+//   - path: The virtual path to inspect.
+//
+// Returns the file information, or an error if the path cannot be resolved
+// (not mounted) or if the file does not exist.
+func (v *VirtualEnvironment) Stat(path string) (os.FileInfo, error) {
+	realPath, err := v.ResolvePath(path)
+	if err != nil {
+		return nil, err
+	}
+	return os.Stat(realPath)
+}
+
+// Exists checks whether a file or directory exists at the specified virtual path.
+//
+// Arguments:
+//   - path: The virtual path to check.
+//
+// Returns:
+//   - (true, nil) if the file or directory exists.
+//   - (false, nil) if the path resolves successfully but the file does not exist.
+//   - (false, error) if the path cannot be resolved (e.g. not mounted).
+func (v *VirtualEnvironment) Exists(path string) (bool, error) {
+	realPath, err := v.ResolvePath(path)
+	if err != nil {
+		return false, err
+	}
+	_, err = os.Stat(realPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// Rename renames (moves) a file or directory from oldPath to newPath within
+// the virtual filesystem. It is equivalent to os.Rename.
+//
+// Both paths must resolve to the same mount point. Cross-mount rename
+// operations are not supported and will return an error.
+//
+// Arguments:
+//   - oldPath: The current virtual path of the file or directory.
+//   - newPath: The desired new virtual path.
+//
+// Returns an error if either path cannot be resolved, if the paths belong
+// to different mount points, or if the rename operation fails.
+func (v *VirtualEnvironment) Rename(oldPath, newPath string) error {
+	realOld, err := v.ResolvePath(oldPath)
+	if err != nil {
+		return err
+	}
+	realNew, err := v.ResolvePath(newPath)
+	if err != nil {
+		return err
+	}
+	// Cross-mount check: ensure both paths share the same mount point root
+	oldMount := v.findMountRoot(oldPath)
+	newMount := v.findMountRoot(newPath)
+	if oldMount != newMount {
+		return fmt.Errorf("cross-mount rename not supported: %s -> %s", oldPath, newPath)
+	}
+	return os.Rename(realOld, realNew)
+}
+
+// RemoveAll removes the file or directory at the specified virtual path,
+// including all children if it is a directory. It is equivalent to os.RemoveAll.
+//
+// As a safety measure, removing a mount point root directory is prohibited
+// and will return an error. This prevents accidental deletion of entire
+// mounted volumes.
+//
+// Arguments:
+//   - path: The virtual path to remove.
+//
+// Warnings:
+//   - This operation is permanent and recursive.
+//   - Mount point roots cannot be removed.
+//
+// Returns an error if the path cannot be resolved, if the path is a mount
+// point root, or if the removal fails.
+func (v *VirtualEnvironment) RemoveAll(path string) error {
+	realPath, err := v.ResolvePath(path)
+	if err != nil {
+		return err
+	}
+	// Safety guard: prevent removal of mount point roots
+	for _, hostPath := range v.mounts {
+		if filepath.Clean(realPath) == filepath.Clean(hostPath) {
+			return fmt.Errorf("cannot remove mount point root: %s", path)
+		}
+	}
+	return os.RemoveAll(realPath)
+}
+
+// AppendFile appends data to the file at the specified virtual path.
+// If the file does not exist, it is created with permission 0644.
+// If the file exists, data is appended to the end.
+//
+// Arguments:
+//   - path: The virtual path of the file.
+//   - data: The content to append.
+//
+// Returns an error if the path cannot be resolved (not mounted) or if
+// the write operation fails.
+func (v *VirtualEnvironment) AppendFile(path string, data []byte) error {
+	realPath, err := v.ResolvePath(path)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(realPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.Write(data)
+	return err
+}
+
+// MkdirTemp creates a new temporary directory in the virtual directory dir
+// with a name that matches the pattern. It is similar to os.MkdirTemp but
+// operates within the virtual filesystem.
+//
+// The pattern follows the same rules as os.MkdirTemp: if it includes a "*",
+// the random string replaces the "*"; otherwise, the random string is appended.
+//
+// Unlike os.MkdirTemp, this method returns a virtual path (not a host path),
+// allowing the caller to use it with other VirtualEnvironment methods.
+//
+// Arguments:
+//   - dir: The virtual directory in which to create the temporary directory.
+//   - pattern: The pattern for the temporary directory name (e.g. "tmp-*").
+//
+// Returns the virtual path of the created temporary directory, or an error
+// if the directory cannot be resolved or creation fails.
+//
+// Notes:
+//   - The caller is responsible for removing the directory when it is no longer
+//     needed, using RemoveAll.
+func (v *VirtualEnvironment) MkdirTemp(dir, pattern string) (string, error) {
+	realDir, err := v.ResolvePath(dir)
+	if err != nil {
+		return "", err
+	}
+	realPath, err := os.MkdirTemp(realDir, pattern)
+	if err != nil {
+		return "", err
+	}
+	// Convert host path back to virtual path
+	baseName := filepath.Base(realPath)
+	virtualPath := vpath.Join(dir, baseName)
+	return virtualPath, nil
+}
+
+// CreateTemp creates a new temporary file in the virtual directory dir
+// with a name that matches the pattern. It is similar to os.CreateTemp but
+// returns a virtual path instead of an *os.File handle.
+//
+// The pattern follows the same rules as os.CreateTemp: if it includes a "*",
+// the random string replaces the "*"; otherwise, the random string is appended.
+//
+// The file is created empty and immediately closed. Use WriteFile or AppendFile
+// to write content to it.
+//
+// Arguments:
+//   - dir: The virtual directory in which to create the temporary file.
+//   - pattern: The pattern for the temporary file name (e.g. "log-*.txt").
+//
+// Returns the virtual path of the created temporary file, or an error
+// if the directory cannot be resolved or creation fails.
+func (v *VirtualEnvironment) CreateTemp(dir, pattern string) (string, error) {
+	realDir, err := v.ResolvePath(dir)
+	if err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp(realDir, pattern)
+	if err != nil {
+		return "", err
+	}
+	// Close immediately; we return only the path
+	name := f.Name()
+	f.Close()
+	// Convert host path back to virtual path
+	baseName := filepath.Base(name)
+	virtualPath := vpath.Join(dir, baseName)
+	return virtualPath, nil
 }
